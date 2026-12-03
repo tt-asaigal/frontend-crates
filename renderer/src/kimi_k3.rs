@@ -9,7 +9,7 @@
 //! Keeping that distinction is required both for model parity and to prevent a
 //! literal marker in user content from becoming prompt structure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, value::RawValue};
@@ -288,6 +288,7 @@ fn validate_tool_declarations(top_level: Option<&Value>, messages: &[Value]) -> 
     // The OpenAI schema does not enforce Kimi's tool-name rules.
     for tool in top_level.and_then(Value::as_array).into_iter().flatten() {
         let name = dynamic_tool_entry_name(tool)?;
+        validate_strict_schema(tool, name)?;
         if !seen.insert(name) {
             return Err(PromptRenderError::invalid_request(format!(
                 "tool {name:?} is declared more than once in `tools`"
@@ -309,6 +310,7 @@ fn validate_tool_declarations(top_level: Option<&Value>, messages: &[Value]) -> 
         }
         for tool in dynamic_tools_of(message)?.into_iter().flatten() {
             let name = dynamic_tool_entry_name(tool)?;
+            validate_strict_schema(tool, name)?;
             if !seen.insert(name) {
                 return Err(PromptRenderError::invalid_request(format!(
                     "tool {name:?} is declared more than once across `tools` and dynamic message tools"
@@ -318,6 +320,98 @@ fn validate_tool_declarations(top_level: Option<&Value>, messages: &[Value]) -> 
         }
     }
     Ok(())
+}
+
+/// A strict tool's parameters must have a finite instance: no schema may
+/// require itself through `$ref`, required properties or non-empty arrays.
+fn validate_strict_schema(tool: &Value, name: &str) -> Result<()> {
+    let function = tool.get("function").unwrap_or(tool);
+    let Some(root) = function.get("parameters") else {
+        return Ok(());
+    };
+    if function.get("strict") != Some(&Value::Bool(true)) || !requires_itself(root) {
+        return Ok(());
+    }
+    Err(PromptRenderError::invalid_request(format!(
+        "Invalid schema for function '{name}': a schema must not require itself"
+    ))
+    .into())
+}
+
+fn requires_itself(root: &Value) -> bool {
+    let id = |schema: &Value| std::ptr::from_ref(schema);
+    let (mut seen, mut finite) = (HashSet::new(), HashSet::new());
+    let mut pending = vec![root];
+    while let Some(start) = pending.pop() {
+        if !seen.insert(id(start)) {
+            continue;
+        }
+        pending.extend(
+            subschemas(root, start)
+                .into_iter()
+                .map(|(schema, _)| schema),
+        );
+        // Depth-first along required edges; `path` holds the schemas being expanded.
+        let mut path = HashSet::new();
+        let mut stack = vec![(start, false)];
+        while let Some((schema, expanded)) = stack.pop() {
+            if expanded {
+                path.remove(&id(schema));
+                finite.insert(id(schema));
+            } else if !finite.contains(&id(schema)) {
+                if !path.insert(id(schema)) {
+                    return true;
+                }
+                stack.push((schema, true));
+                let required = subschemas(root, schema)
+                    .into_iter()
+                    .filter(|(_, required)| *required);
+                stack.extend(required.map(|(schema, _)| (schema, false)));
+            }
+        }
+    }
+    false
+}
+
+/// Each direct subschema, and whether every instance of `schema` must hold an
+/// instance of it.
+fn subschemas<'a>(root: &'a Value, schema: &'a Value) -> Vec<(&'a Value, bool)> {
+    let kind = schema.get("type").and_then(Value::as_str);
+    let required = schema.get("required").and_then(Value::as_array);
+    let mut subschemas = Vec::new();
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(target) = local_ref(root, reference)
+    {
+        subschemas.push((target, true));
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        subschemas.extend(properties.iter().map(|(name, property)| {
+            let required = required.is_some_and(|names| names.iter().any(|n| n == name.as_str()));
+            (property, kind == Some("object") && required)
+        }));
+    }
+    if let Some(items) = schema.get("items") {
+        let non_empty = schema.get("minItems").and_then(Value::as_u64) > Some(0);
+        subschemas.push((items, kind == Some("array") && non_empty));
+    }
+    let any_of = schema.get("anyOf").and_then(Value::as_array);
+    subschemas.extend(any_of.into_iter().flatten().map(|schema| (schema, false)));
+    subschemas
+}
+
+/// The schema a document-local `$ref` points at: `#` or `#/json/pointer`,
+/// percent-decoded.
+fn local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut fragment = reference.strip_prefix('#')?.bytes();
+    let mut pointer = Vec::new();
+    while let Some(byte) = fragment.next() {
+        pointer.push(match byte {
+            b'%' => (hex(fragment.next()?)? * 16 + hex(fragment.next()?)?) as u8,
+            _ => byte,
+        });
+    }
+    root.pointer(&String::from_utf8(pointer).ok()?)
 }
 
 /// Whether `content` carries text: missing, `null`, `""`, and `[]` all count
@@ -1676,6 +1770,58 @@ mod tests {
             invalid_request_message(&error),
             "Kimi K3 dynamic tool messages need `tools` to be an array"
         );
+    }
+
+    /// A strict tool whose schema has no finite instance is refused.
+    #[test]
+    fn rejects_self_requiring() {
+        let user = json!({"role": "user", "content": "Go"});
+        let render = |tools: Option<Value>, messages: Value| {
+            let mut request = Request::new(messages);
+            request.tools = tools;
+            fmt().render(&request)
+        };
+        let tool = |strict: bool, parameters: Value| json!({"type": "function", "function": {"name": "walk", "strict": strict, "parameters": parameters}});
+        let next = |property: Value, required: &[&str]| json!({"type": "object", "properties": {"next": property}, "required": required});
+        let list = |min_items: u64| json!({"type": "array", "minItems": min_items, "items": {"$ref": "#"}});
+        let cases = [
+            (json!({"$ref": "#"}), true),
+            (next(json!({"$ref": "#"}), &["next"]), true),
+            (next(json!({"$ref": "#"}), &[]), false),
+            (next(list(1), &["next"]), true),
+            (next(list(0), &["next"]), false),
+            (
+                next(
+                    json!({"anyOf": [{"$ref": "#"}, {"type": "null"}]}),
+                    &["next"],
+                ),
+                false,
+            ),
+            // The cycle is off the root, behind an optional property and an escaped pointer.
+            (
+                json!({
+                    "type": "object",
+                    "properties": {"tree": {"$ref": "#/$defs/a%20node"}},
+                    "$defs": {"a node": next(json!({"$ref": "#/$defs/a%20node"}), &["next"])}
+                }),
+                true,
+            ),
+        ];
+        for (parameters, refused) in cases {
+            let result = render(Some(json!([tool(true, parameters.clone())])), json!([user]));
+            assert_eq!(result.is_err(), refused, "{parameters}");
+            if let Err(error) = result {
+                assert_eq!(
+                    invalid_request_message(&error),
+                    "Invalid schema for function 'walk': a schema must not require itself"
+                );
+            }
+        }
+
+        let cycle = json!({"$ref": "#"});
+        assert!(render(Some(json!([tool(false, cycle.clone())])), json!([user])).is_ok());
+        let bare = json!([{"name": "walk", "strict": true, "parameters": cycle}]);
+        assert!(render(None, json!([{"role": "system", "tools": bare}, user])).is_err());
     }
 
     /// Moonshot's official dynamic-tools verifier sends `"content": ""`
