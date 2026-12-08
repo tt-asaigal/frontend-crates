@@ -19,7 +19,7 @@ A `+tt.N` tag is cut only after `cargo test -p dynamo-parsers` is green on that 
 Patches 1 to 4 are in `parsers/v1/src/tool_calling/xml/glm47_parser.rs` (plus two expected values in
 `conformance/utils/src/glm47_schema_cases.json`); 5 and 6 also touch the streaming jail (`parsers/v1/src/tool_calling/jail/`).
 Patch 7 is in `parsers/v1/src/tool_calling/xtml/kimi_k3_parser.rs` and reuses patch 4's helpers from the GLM-4.7 parser.
-Patches 8 and 9 are in `renderer/` (crate `dynamo-renderer`), gated on `cargo test -p dynamo-renderer`.
+Patches 8–11 are in `renderer/` (crate `dynamo-renderer`), gated on `cargo test -p dynamo-renderer`.
 
 | # | Patch | Upstream status |
 | --- | --- | --- |
@@ -32,6 +32,8 @@ Patches 8 and 9 are in `renderer/` (crate `dynamo-renderer`), gated on `cargo te
 | 7 | kimi_k3 parser: patch 4's two rules for Kimi K3 JSON arguments | Not submitted. On 10.0.7 only. |
 | 8 | kimi_k3 renderer: history tool-call arguments, tool declarations and `tool_choice=none` rendered like `encoding_k3`. Adds `OAIPromptFormatter::accepts_raw_tool_call_arguments` and `OAIChatLikeRequest::raw_tools` | Not submitted. On 10.0.7 only. Needs ai-dynamo to call the two hooks and a `dynamo-renderer` entry in `[patch.crates-io]`. |
 | 9 | kimi_k3 renderer: refuse a strict tool whose parameter schema requires itself through `$ref`, required properties or non-empty arrays | Not submitted. On 10.0.7 only. The Moonshot verifier expects the refusal; it is here so the stack needs no ai-dynamo change for it. |
+| 10 | kimi_k3 renderer: gather media in the same tool-result order used to render the prompt | Kimi portion of [upstream #283](https://github.com/ai-dynamo/frontend-crates/pull/283), backported to 10.0.7. |
+| 11 | kimi_k3 renderer: emit one special `<\|media_pad\|>` per video, interleaved with image pads and ordinary text | On 10.0.7 only. The worker expands video frames. For mixed sources it needs the frontend's `multi_modal_order` ([upstream #16870](https://github.com/ai-dynamo/dynamo/pull/16870)) to index the per-modality payloads. |
 
 On 11.0.11 patch 1 is absent (upstream has it): patch 2 as re-applied there also keeps upstream's own changes to the
 file since 10.0.7 (`has_unsupported_schema_ref_scope` is `pub(crate)` for #517; whitespace between `</arg_key>` and

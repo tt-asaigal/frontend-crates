@@ -23,10 +23,10 @@ const OPEN_TOKEN: &str = "<|open|>";
 const CLOSE_TOKEN: &str = "<|close|>";
 const SEP_TOKEN: &str = "<|sep|>";
 const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
-/// The one token this renderer emits per image.
+/// The one token this renderer emits per image or video, in content-part order.
 ///
 /// This is the canonical frontend contract: exactly one `<|media_pad|>` per
-/// image, for every engine. It is a registered special token in the K3
+/// source, not per video frame. It is a registered special token in the K3
 /// tokenizer (`config.json`'s `media_placeholder_token_id`), so it encodes to
 /// a single id and stays one id no matter what surrounds it.
 ///
@@ -36,7 +36,7 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// (vLLM) convert from the pad on the worker side, where a single known id is
 /// a reliable thing to substitute; matching a shattered string is not.
 ///
-/// Equivalent to calling the checkpoint's own
+/// For images this is equivalent to calling the checkpoint's own
 /// `encoding_k3.build_chat_segments(image_prompts=["<|media_pad|>"] * n)` —
 /// `image_prompts` is the model author's hook for exactly this choice, and
 /// `<|kimi_image_placeholder|>` is only its `None` fallback.
@@ -606,7 +606,9 @@ fn render_content_segments(
         Value::Array(parts) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("image" | "image_url") => control(segments, MEDIA_PAD),
+                    Some("image" | "image_url" | "video" | "video_url") => {
+                        control(segments, MEDIA_PAD)
+                    }
                     _ => {
                         if let Some(part_text) = part.get("text") {
                             text(segments, value_as_body_text(part_text)?);
@@ -1461,6 +1463,39 @@ mod tests {
                 assert_eq!(prompt.matches(MEDIA_PAD).count(), labels.len());
             }
         }
+    }
+
+    #[test]
+    fn public_mixed_content_preserves_text_and_media_boundaries() {
+        let request: dynamo_protocols::types::CreateChatCompletionRequest =
+            serde_json::from_value(json!({"model":"kimi-k3", "messages":[{
+                "role":"user", "content":[
+                    {"type":"text","text":"first"},
+                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+                    {"type":"text","text":"next <|media_pad|>"},
+                    {"type":"video_url","video_url":{"url":"https://example.com/b.mp4"}},
+                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+                    {"type":"text","text":"last"}
+                ]
+            }]}))
+            .unwrap();
+        let prompt = fmt().render_prompt(&request).unwrap();
+        let segments = prompt.segments().unwrap();
+        let start = segments.iter().position(|s| s.text == "first").unwrap();
+        assert_eq!(
+            segments[start..start + 6]
+                .iter()
+                .map(|s| (s.text.as_str(), s.allow_special))
+                .collect::<Vec<_>>(),
+            [
+                ("first", false),
+                (MEDIA_PAD, true),
+                ("next <|media_pad|>", false),
+                (MEDIA_PAD, true),
+                (MEDIA_PAD, true),
+                ("last", false),
+            ]
+        );
     }
 
     #[test]
