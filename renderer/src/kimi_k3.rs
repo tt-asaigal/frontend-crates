@@ -23,10 +23,10 @@ const OPEN_TOKEN: &str = "<|open|>";
 const CLOSE_TOKEN: &str = "<|close|>";
 const SEP_TOKEN: &str = "<|sep|>";
 const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
-/// The one token this renderer emits per image.
+/// The one token this renderer emits per image or video, in content-part order.
 ///
 /// This is the canonical frontend contract: exactly one `<|media_pad|>` per
-/// image, for every engine. It is a registered special token in the K3
+/// source, not per video frame. It is a registered special token in the K3
 /// tokenizer (`config.json`'s `media_placeholder_token_id`), so it encodes to
 /// a single id and stays one id no matter what surrounds it.
 ///
@@ -36,7 +36,7 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// (vLLM) convert from the pad on the worker side, where a single known id is
 /// a reliable thing to substitute; matching a shattered string is not.
 ///
-/// Equivalent to calling the checkpoint's own
+/// For images this is equivalent to calling the checkpoint's own
 /// `encoding_k3.build_chat_segments(image_prompts=["<|media_pad|>"] * n)` —
 /// `image_prompts` is the model author's hook for exactly this choice, and
 /// `<|kimi_image_placeholder|>` is only its `None` fallback.
@@ -119,6 +119,45 @@ impl KimiK3Formatter {
 impl OAIPromptFormatter for KimiK3Formatter {
     fn supports_add_generation_prompt(&self) -> bool {
         true
+    }
+
+    fn media_message_order(&self, req: &dyn OAIChatLikeRequest) -> Option<Vec<usize>> {
+        use dynamo_protocols::types::ChatCompletionRequestMessage as Message;
+        let order = if let Some(messages) = req.typed_messages() {
+            if !messages
+                .iter()
+                .any(|message| matches!(message, Message::Tool(_)))
+            {
+                return None;
+            }
+            tool_result_order(messages.iter().map(|message| {
+                match message {
+                    Message::Assistant(assistant) => OrderMessage::Assistant(
+                        assistant
+                            .tool_calls
+                            .iter()
+                            .flatten()
+                            .map(|call| (call.id.as_str(), Some(call.function.name.as_str())))
+                            .collect(),
+                    ),
+                    Message::Tool(tool) => OrderMessage::Tool(Some(tool.tool_call_id.as_str())),
+                    _ => OrderMessage::Other,
+                }
+            }))
+        } else {
+            let messages = json_value(req.messages()).ok()?;
+            let messages = messages.as_array()?;
+            if !messages.iter().any(|message| message["role"] == "tool") {
+                return None;
+            }
+            return Some(
+                raw_tool_result_order(messages)
+                    .into_iter()
+                    .map(|(index, _)| index)
+                    .collect(),
+            );
+        };
+        Some(order.into_iter().map(|(index, _)| index).collect())
     }
 
     fn render(&self, req: &dyn OAIChatLikeRequest) -> Result<String> {
@@ -567,7 +606,9 @@ fn render_content_segments(
         Value::Array(parts) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("image" | "image_url") => control(segments, MEDIA_PAD),
+                    Some("image" | "image_url" | "video" | "video_url") => {
+                        control(segments, MEDIA_PAD)
+                    }
                     _ => {
                         if let Some(part_text) = part.get("text") {
                             text(segments, value_as_body_text(part_text)?);
@@ -913,80 +954,104 @@ fn render_assistant_segments(
     Ok(())
 }
 
-fn tool_call_index(tool_calls: Option<&Value>) -> HashMap<String, (usize, Option<String>)> {
-    let mut index = HashMap::new();
-    let Some(tool_calls) = tool_calls.and_then(Value::as_array) else {
-        return index;
-    };
-    for (position, tool_call) in tool_calls.iter().enumerate() {
-        let Some(id) = tool_call.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let function = tool_call.get("function").unwrap_or(tool_call);
-        let name = function
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        index.entry(id.to_string()).or_insert((position + 1, name));
+enum OrderMessage<'a> {
+    Assistant(Vec<(&'a str, Option<&'a str>)>),
+    Tool(Option<&'a str>),
+    Other,
+}
+
+// Rendering and media collection share K3's contiguous-run ordering. If any
+// result is unresolved, preserve the whole run and leave its tool names alone.
+fn tool_result_order<'a>(
+    messages: impl Iterator<Item = OrderMessage<'a>>,
+) -> Vec<(usize, Option<&'a str>)> {
+    let mut output = Vec::new();
+    let mut current_index = HashMap::new();
+    let mut messages = messages.enumerate().peekable();
+    while let Some((index, message)) = messages.next() {
+        match message {
+            OrderMessage::Assistant(calls) => {
+                current_index.clear();
+                for (position, (id, name)) in calls.into_iter().enumerate() {
+                    current_index.entry(id).or_insert((position, name));
+                }
+                output.push((index, None));
+            }
+            OrderMessage::Tool(id) => {
+                let mut run = vec![(index, id)];
+                while let Some((index, OrderMessage::Tool(id))) =
+                    messages.next_if(|(_, message)| matches!(message, OrderMessage::Tool(_)))
+                {
+                    run.push((index, id));
+                }
+                let matched: Option<Vec<_>> = run
+                    .iter()
+                    .map(|&(index, id)| {
+                        id.and_then(|id| current_index.get(id))
+                            .map(|&(position, name)| (position, index, name))
+                    })
+                    .collect();
+                if let Some(mut matched) = matched {
+                    matched.sort_by_key(|&(position, index, _)| (position, index));
+                    output.extend(matched.into_iter().map(|(_, index, name)| (index, name)));
+                } else {
+                    output.extend(run.into_iter().map(|(index, _)| (index, None)));
+                }
+            }
+            OrderMessage::Other => output.push((index, None)),
+        }
     }
-    index
+    output
+}
+
+fn raw_tool_result_order(messages: &[Value]) -> Vec<(usize, Option<&str>)> {
+    tool_result_order(messages.iter().map(|message| {
+        match message["role"].as_str() {
+            Some("assistant") => OrderMessage::Assistant(
+                message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|call| {
+                        let id = call.get("id")?.as_str()?;
+                        let function = call.get("function").unwrap_or(call);
+                        Some((id, function.get("name").and_then(Value::as_str)))
+                    })
+                    .collect(),
+            ),
+            Some("tool") => OrderMessage::Tool(
+                message
+                    .get("tool_call_id")
+                    .or_else(|| message.get("id"))
+                    .and_then(Value::as_str),
+            ),
+            _ => OrderMessage::Other,
+        }
+    }))
 }
 
 fn normalize_tool_result_messages(messages: Vec<Value>) -> Result<Vec<Value>> {
-    let mut output = Vec::with_capacity(messages.len());
-    let mut current_index = HashMap::new();
-    let mut messages = messages.into_iter().peekable();
-
-    while let Some(message) = messages.peek() {
-        let role = message.get("role").and_then(Value::as_str);
-        if role == Some("assistant") {
-            current_index = tool_call_index(message.get("tool_calls"));
-            output.push(messages.next().expect("peeked message"));
-            continue;
-        }
-        if role != Some("tool") {
-            output.push(messages.next().expect("peeked message"));
-            continue;
-        }
-
-        let mut run: Vec<(Option<usize>, usize, Value, Option<String>)> = Vec::new();
-        let mut unresolved = false;
-        let mut offset = 0;
-        while messages
-            .peek()
-            .is_some_and(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-        {
-            let tool_message = messages.next().expect("peeked tool message");
-            let call_id = tool_message
-                .get("tool_call_id")
-                .or_else(|| tool_message.get("id"))
-                .and_then(Value::as_str);
-            let matched = call_id.and_then(|id| current_index.get(id));
-            if let Some((tool_position, name)) = matched {
-                run.push((Some(*tool_position), offset, tool_message, name.clone()));
-            } else {
-                unresolved = true;
-                run.push((None, offset, tool_message, None));
-            }
-            offset += 1;
-        }
-
-        if unresolved {
-            output.extend(run.into_iter().map(|(_, _, message, _)| message));
-            continue;
-        }
-        run.sort_by_key(|(tool_position, offset, _, _)| (*tool_position, *offset));
-        for (_, _, mut message, name) in run {
+    let order: Vec<_> = raw_tool_result_order(&messages)
+        .into_iter()
+        .map(|(index, name)| (index, name.map(str::to_string)))
+        .collect();
+    let mut messages: Vec<_> = messages.into_iter().map(Some).collect();
+    Ok(order
+        .into_iter()
+        .map(|(index, name)| {
+            let mut message = messages[index]
+                .take()
+                .expect("tool result order is a permutation");
             if let (Some(name), Some(message)) = (name, message.as_object_mut()) {
                 message.insert("tool".to_string(), Value::String(name.clone()));
                 if message.contains_key("name") {
                     message.insert("name".to_string(), Value::String(name));
                 }
             }
-            output.push(message);
-        }
-    }
-    Ok(output)
+            message
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1318,6 +1383,7 @@ mod tests {
 
     #[test]
     fn renders_one_media_pad_per_image() {
+        assert!(fmt().media_message_order(&image_request()).is_none());
         let segments = image_segments(&fmt(), &image_request());
 
         let matches: Vec<_> = segments
@@ -1334,6 +1400,101 @@ mod tests {
             !segments
                 .iter()
                 .any(|segment| segment.text.contains("kimi_image_placeholder")),
+        );
+    }
+
+    #[test]
+    fn tool_media_order_matches_rendered_placeholders() {
+        let assistant = json!({"role":"assistant", "tool_calls":[
+            {"id":"a","type":"function","function":{"name":"first","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"second","arguments":"{}"}}
+        ]});
+        let tool = |id: &str, labels: &[&str]| {
+            json!({
+                "role":"tool", "tool_call_id":id,
+                "content":labels.iter().flat_map(|label| [
+                    json!({"type":"text","text":label}),
+                    json!({"type":"image_url","image_url":{"url":format!("https://example.com/{label}")},"uuid":label})
+                ]).collect::<Vec<_>>()
+            })
+        };
+        let a = tool("a", &["MEDIA_A1", "MEDIA_A2"]);
+        let b = tool("b", &["MEDIA_B"]);
+        let user = json!({"role":"user","content":[
+            {"type":"text","text":"MEDIA_USER"},
+            {"type":"image_url","image_url":{"url":"https://example.com/user"},"uuid":"MEDIA_USER"}
+        ]});
+        for (messages, expected) in [
+            (json!([assistant, b, a]), vec![0, 2, 1]),
+            (json!([assistant, b, user, a]), vec![0, 1, 2, 3]),
+            (
+                json!([assistant, b, tool("unknown", &["MEDIA_UNKNOWN"])]),
+                vec![0, 1, 2],
+            ),
+        ] {
+            let typed: dynamo_protocols::types::CreateChatCompletionRequest =
+                serde_json::from_value(json!({"model":"kimi-k3","messages":messages})).unwrap();
+            let raw = Request::new(messages.clone());
+            for request in [&typed as &dyn OAIChatLikeRequest, &raw] {
+                let order = fmt()
+                    .media_message_order(request)
+                    .unwrap_or_else(|| (0..messages.as_array().unwrap().len()).collect());
+                assert_eq!(order, expected);
+                // Text labels beside real images make placeholder order observable.
+                let labels: Vec<_> = order
+                    .iter()
+                    .flat_map(|&index| {
+                        messages[index]["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                    })
+                    .collect();
+                let prompt = fmt().render(request).unwrap();
+                let positions: Vec<_> = labels
+                    .iter()
+                    .map(|label| prompt.find(label).unwrap())
+                    .collect();
+                assert!(
+                    positions.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{prompt}"
+                );
+                assert_eq!(prompt.matches(MEDIA_PAD).count(), labels.len());
+            }
+        }
+    }
+
+    #[test]
+    fn public_mixed_content_preserves_text_and_media_boundaries() {
+        let request: dynamo_protocols::types::CreateChatCompletionRequest =
+            serde_json::from_value(json!({"model":"kimi-k3", "messages":[{
+                "role":"user", "content":[
+                    {"type":"text","text":"first"},
+                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+                    {"type":"text","text":"next <|media_pad|>"},
+                    {"type":"video_url","video_url":{"url":"https://example.com/b.mp4"}},
+                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+                    {"type":"text","text":"last"}
+                ]
+            }]}))
+            .unwrap();
+        let prompt = fmt().render_prompt(&request).unwrap();
+        let segments = prompt.segments().unwrap();
+        let start = segments.iter().position(|s| s.text == "first").unwrap();
+        assert_eq!(
+            segments[start..start + 6]
+                .iter()
+                .map(|s| (s.text.as_str(), s.allow_special))
+                .collect::<Vec<_>>(),
+            [
+                ("first", false),
+                (MEDIA_PAD, true),
+                ("next <|media_pad|>", false),
+                (MEDIA_PAD, true),
+                (MEDIA_PAD, true),
+                ("last", false),
+            ]
         );
     }
 
